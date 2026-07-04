@@ -20,6 +20,8 @@ Estrutura esperada:
 """
 
 import json
+import os
+import hashlib
 import random
 import re
 import time
@@ -229,7 +231,7 @@ def _call_llm_once(prompt: str, provider: str, model: str) -> str:
         response = _get_gemini_client().models.generate_content(
             model=model,
             contents=prompt,
-            config={"response_mime_type": "application/json"},  # força saída JSON
+            config={"response_mime_type":"application/json","response_json_schema":{"type":"object","properties":{"translations":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer"},"translation":{"type":"string"}},"required":["index","translation"]}},"new_glossary_terms":{"type":"object","additionalProperties":{"type":"string"}}},"required":["translations","new_glossary_terms"]}},  # força saída JSON
         )
         return response.text
 
@@ -437,9 +439,18 @@ def translate_batch(
 
     prompt = build_batch_prompt(items, context_docs, glossary, target_lang)
 
-    raw = call_llm(prompt, provider=provider, model=model)
-    raw = raw.strip().removeprefix("```json").removesuffix("```").strip()
-    result = json.loads(raw)
+    for _attempt in range(3):
+        raw = call_llm(prompt, provider=provider, model=model)
+        raw = raw.strip().removeprefix("```json").removesuffix("```").strip()
+        try:
+            result = json.loads(raw)
+            break
+        except json.JSONDecodeError as e:
+            print(f"[invalid json] {e}")
+            start=max(0,e.pos-200); end=min(len(raw),e.pos+200)
+            print(raw[start:end])
+            if _attempt==2:
+                raise
 
     glossary.update(result.get("new_glossary_terms", {}))
 
@@ -458,6 +469,31 @@ def translate_batch(
     ]
 
 
+
+def make_progress_key(path, original):
+    digest = hashlib.sha256((repr(path)+" "+original).encode("utf-8")).hexdigest()
+    return digest
+
+def load_progress():
+    if os.path.exists("translation_progress.json"):
+        with open("translation_progress.json","r",encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+def save_progress(output_tree, glossary, progress):
+    with open(config.strings_output_path,"w",encoding="utf-8") as f:
+        json.dump(output_tree,f,ensure_ascii=False,indent=2)
+    with open(config.glossary_output_path,"w",encoding="utf-8") as f:
+        json.dump(glossary,f,ensure_ascii=False,indent=2)
+    with open("translation_progress.json","w",encoding="utf-8") as f:
+        json.dump(progress,f,ensure_ascii=False,indent=2)
+
+def get_value_at_path(root, path):
+    node=root
+    for p in path[:-1]:
+        node=node[p]
+    return node[path[-1]]
+
 # ----------------------------------------------------------------------
 # 4. Loop principal
 # ----------------------------------------------------------------------
@@ -473,10 +509,20 @@ def main():
 
     docs = parse_wiki_dump(config.wiki_dump_path)
 
-    glossary: dict[str, str] = {}
+    if os.path.exists(config.glossary_output_path):
+        with open(config.glossary_output_path, encoding="utf-8") as f:
+            glossary = json.load(f)
+    else:
+        glossary = {}
+    progress = load_progress()
+
     # copia profunda simples via round-trip de JSON: escrevemos as traduções
     # em cima dessa cópia, mantendo a MESMA estrutura de pastas do original.
-    output_tree = json.loads(json.dumps(strings_tree))
+    if os.path.exists(config.strings_output_path):
+        with open(config.strings_output_path, encoding="utf-8") as f:
+            output_tree=json.load(f)
+    else:
+        output_tree = json.loads(json.dumps(strings_tree))
 
     leaves = walk_and_collect_leaves(strings_tree)
     print(f"{len(leaves)} strings encontradas na árvore.")
@@ -484,7 +530,13 @@ def main():
     # separa o que precisa ser traduzido do que pode ser pulado, ANTES de
     # montar os lotes — assim um lote nunca desperdiça espaço com nomes
     # próprios/siglas que já sabemos que não vão pra LLM
-    translatable = [(path, value) for path, value in leaves if not should_skip_translation(path, value)]
+    translatable=[]
+    for path,value in leaves:
+        if should_skip_translation(path,value):
+            continue
+        if make_progress_key(path,value) in progress:
+            continue
+        translatable.append((path,value))
     for path, value in leaves:
         if should_skip_translation(path, value):
             print(f"[skip] {path_to_display_string(path)}: {value}")
@@ -501,7 +553,9 @@ def main():
 
         for (path, _), translation in zip(batch, translations):
             set_value_at_path(output_tree, path, translation)
+            progress[make_progress_key(path, _)] = True
             print(f"{path_to_display_string(path)}: {translation}")
+        save_progress(output_tree, glossary, progress)
 
     with open(config.strings_output_path, "w", encoding="utf-8") as f:
         json.dump(output_tree, f, ensure_ascii=False, indent=2)
